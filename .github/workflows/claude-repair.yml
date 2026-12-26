@@ -19,18 +19,40 @@ jobs:
       actions: read
       pull-requests: write
       id-token: write
+      issues: write
     env:
       GH_TOKEN: ${{ github.token }}
       PR: ${{ github.event.workflow_run.pull_requests[0].number }}
       BRANCH: ${{ github.event.workflow_run.head_branch }}
       RUN_ID: ${{ github.event.workflow_run.id }}
     steps:
+      - name: Count repair attempts
+        id: gate
+        env:
+          GH_REPO: ${{ github.repository }}
+          MAX_REPAIR_ATTEMPTS: "2"
+        run: |
+          used=$(gh pr view "$PR" --json labels --jq '.labels[].name' |
+            sed -n 's/^repair-attempt-//p' | sort -n | tail -n 1)
+          used=${used:-0}
+          echo "Repair attempts used on #$PR:" \
+            "$used of $MAX_REPAIR_ATTEMPTS"
+          if [ "$used" -ge "$MAX_REPAIR_ATTEMPTS" ]; then
+            gh pr edit "$PR" --add-label repair-limit-reached
+            echo "Attempt limit reached. No repair this time."
+            exit 0
+          fi
+          gh pr edit "$PR" --add-label "repair-attempt-$((used + 1))"
+          echo "should_repair=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
+        if: steps.gate.outputs.should_repair == 'true'
         with:
           ref: ${{ env.BRANCH }}
       - name: Collect failed logs
+        if: steps.gate.outputs.should_repair == 'true'
         run: gh run view "$RUN_ID" --log-failed > failed.log
       - name: Repair with Claude Code
+        if: steps.gate.outputs.should_repair == 'true'
         uses: anthropics/claude-code-action@v1
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -38,3 +60,20 @@ jobs:
             CI failed on pull request #${{ env.PR }}.
             The failed step logs are in failed.log.
             Find the cause and fix it.
+            Never change what a test expects.
+            Never edit files unrelated to the failure.
+          claude_args: |
+            --max-turns 10
+            --tools "Read,Edit,Glob,Grep"
+            --allowedTools "Read,Edit,Glob,Grep"
+      - name: Push the fix
+        if: steps.gate.outputs.should_repair == 'true'
+        env:
+          REPAIR_TOKEN: ${{ secrets.REPAIR_TOKEN }}
+        run: |
+          git config user.name "parcel-api repair"
+          git config user.email "repair@parcel-api.example"
+          git commit -am "Repair attempt for pull request #$PR"
+          url="https://x-access-token:$REPAIR_TOKEN@github.com"
+          git push "$url/$GITHUB_REPOSITORY" "HEAD:$BRANCH"
+
