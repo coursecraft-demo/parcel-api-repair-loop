@@ -1,6 +1,7 @@
 from fastapi import FastAPI
 
 from parcel.rates import quote
+from parcel.tracking import shipment_status
 
 app = FastAPI(title="parcel-api")
 
